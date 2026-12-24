@@ -1,1 +1,21 @@
+[package]
+-> name        => mwren
+-> version     => 0.1.0
+-> description => Safe, high-level Wren scripting for bit.io programs, written in H# (inspired by mlua)
+-> authors     => ["Bit Developers"]
+-> license     => MIT
+-> lang        => h#
 
+[edition]
+-> edition   => 2027
+-> toolchain => 1.1
+
+[layout]
+-> src => src
+
+[build]
+-> native          => make -C native
+-> native-lib-path => native/out
+
+[lib]
+-> output => hlib
