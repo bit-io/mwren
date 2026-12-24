@@ -1,1 +1,985 @@
+using: 2027
 
+;; mwren - Wren scripting for H# programs, in the spirit of mlua.
+;;
+;;     get [bit::mwren] from [*]
+
+get [std::fs] from [*]
+
+;; ── native bridge (native/mwren_shim.c) ─────────────────────────────────────
+
+extern static [c, "mwren_native"] is
+    fn mw_new(cb: fn(i32, i32, i32, string, string, string, env) -> i32, arg: env_keep, initial_heap: int, min_heap: int, growth: i32) -> ptr
+    fn mw_free(c: ptr) -> i32
+    fn mw_busy(c: ptr) -> i32
+    fn mw_bytes(c: ptr) -> int
+    fn mw_gc(c: ptr)
+    fn mw_interpret(c: ptr, modname: string, source: string) -> i32
+    fn mw_has_variable(c: ptr, modname: string, name: string) -> i32
+    fn mw_get_variable(c: ptr, modname: string, name: string) -> i32
+    fn mw_variable_handle(c: ptr, modname: string, name: string) -> i32
+    fn mw_result(c: ptr) -> ptr
+    fn mw_result_handle(c: ptr) -> i32
+    fn mw_release(c: ptr, h: i32)
+    fn mw_call(c: ptr, receiver: i32, signature: string, args: ptr) -> i32
+
+    fn mw_arg_count(c: ptr) -> i32
+    fn mw_arg(c: ptr, i: i32) -> ptr
+    fn mw_self_id(c: ptr) -> i32
+    fn mw_set_return(c: ptr, v: ptr)
+    fn mw_set_new_id(c: ptr, id: i32)
+    fn mw_set_error(c: ptr, message: string)
+    fn mw_set_source(c: ptr, source: string)
+    fn mw_arg_handle(c: ptr, i: i32) -> i32
+    fn mw_set_limits(c: ptr, steps: int, ms: int, heap: int)
+    fn mw_limit_hit(c: ptr) -> i32
+
+    fn mw_val_new(kind: i32) -> ptr
+    fn mw_val_free(v: ptr)
+    fn mw_val_set_num(v: ptr, d: f64)
+    fn mw_val_set_int(v: ptr, i: int)
+    fn mw_val_set_str(v: ptr, s: string)
+    fn mw_val_push(v: ptr, child: ptr)
+    fn mw_val_type(v: ptr) -> i32
+    fn mw_val_num(v: ptr) -> f64
+    fn mw_val_int(v: ptr) -> int
+    fn mw_val_is_int(v: ptr) -> i32
+    fn mw_val_str(v: ptr) -> string
+    fn mw_val_len(v: ptr) -> i32
+    fn mw_val_at(v: ptr, i: i32) -> ptr
+end
+
+;; ── values ──────────────────────────────────────────────────────────────────
+
+;; kind: 0 null, 1 bool, 2 num, 3 string, 4 list, 5 map, 6 foreign object, 7 other object, 8 reference
+pub struct Value is
+    pub kind: int
+    pub number: f64
+    pub integer: int
+    pub whole: bool
+    pub text: string
+    ;; list: the elements; map: key0, value0, key1, value1, ...
+    pub items: [Value]
+end
+
+fn blank(kind: int) -> Value is
+    let items: [Value] = []
+    return Value { kind: kind, number: 0.0, integer: 0, whole: false, text: "", items: items }
+end
+
+pub fn null_value() -> Value is return blank(0) end
+
+pub fn of_bool(b: bool) -> Value is
+    let v: Value = blank(1)
+    if b is v.integer = 1 end
+    return v
+end
+
+pub fn of_int(i: int) -> Value is
+    let v: Value = blank(2)
+    v.integer = i
+    v.number = i + 0.0
+    v.whole = true
+    return v
+end
+
+pub fn of_num(n: f64) -> Value is
+    let v: Value = blank(2)
+    v.number = n
+    return v
+end
+
+pub fn of_str(s: string) -> Value is
+    let v: Value = blank(3)
+    v.text = s
+    return v
+end
+
+pub fn of_list(items: [Value]) -> Value is
+    let v: Value = blank(4)
+    for x in items is v.items.push(x) end
+    return v
+end
+
+;; keys[i] maps to values[i]
+pub fn of_map(keys: [string], values: [Value]) -> Value is
+    let v: Value = blank(5)
+    let mut i: int = 0
+    while i < keys.len() && i < values.len() is
+        v.items.push(of_str(keys[i]))
+        v.items.push(values[i])
+        i += 1
+    end
+    return v
+end
+
+impl Value is
+    pub fn is_null(self) -> bool is return self.kind == 0 end
+
+    pub fn type_name(self) -> string is
+        if self.kind == 0 is return "null" end
+        if self.kind == 1 is return "bool" end
+        if self.kind == 2 is return "num" end
+        if self.kind == 3 is return "string" end
+        if self.kind == 4 is return "list" end
+        if self.kind == 5 is return "map" end
+        if self.kind == 6 is return "foreign" end
+        return "object"
+    end
+
+    pub fn as_bool(self) -> (bool, err) is
+        if self.kind != 1 is return (false, "expected bool, got " + self.type_name()) end
+        return (self.integer != 0, "")
+    end
+
+    pub fn as_int(self) -> (int, err) is
+        if self.kind != 2 is return (0, "expected num, got " + self.type_name()) end
+        if !self.whole is return (0, "number is not an exact integer") end
+        return (self.integer, "")
+    end
+
+    pub fn as_num(self) -> (f64, err) is
+        if self.kind != 2 is return (0.0, "expected num, got " + self.type_name()) end
+        return (self.number, "")
+    end
+
+    pub fn as_str(self) -> (string, err) is
+        if self.kind != 3 is return ("", "expected string, got " + self.type_name()) end
+        return (self.text, "")
+    end
+
+    ;; host object id of a foreign object
+    pub fn as_object_id(self) -> (int, err) is
+        if self.kind != 6 is return (-1, "expected foreign object, got " + self.type_name()) end
+        return (self.integer, "")
+    end
+
+    ;; number of list elements or map entries
+    pub fn size(self) -> int is
+        if self.kind == 5 is return self.items.len() / 2 end
+        return self.items.len()
+    end
+
+    ;; list element, null when out of range
+    pub fn item(self, i: int) -> Value is
+        if self.kind != 4 || i < 0 || i >= self.items.len() is return null_value() end
+        return self.items[i]
+    end
+
+    ;; map entry with a string key, null when missing
+    pub fn field(self, key: string) -> Value is
+        if self.kind == 5 is
+            let mut i: int = 0
+            while i + 1 < self.items.len() is
+                let k: Value = self.items[i]
+                if k.kind == 3 && k.text == key is return self.items[i + 1] end
+                i += 2
+            end
+        end
+        return null_value()
+    end
+
+    ;; human readable form, for logs and debugging
+    pub fn show(self) -> string is
+        if self.kind == 1 is
+            if self.integer != 0 is return "true" end
+            return "false"
+        end
+        if self.kind == 2 is
+            if self.whole is return to_string(self.integer) end
+            return to_string(self.number)
+        end
+        if self.kind == 3 is return self.text end
+        if self.kind == 4 || self.kind == 5 is
+            let mut out: string = "["
+            if self.kind == 5 is out = "{{" end
+            let mut i: int = 0
+            while i < self.items.len() is
+                if i > 0 is
+                    if self.kind == 5 && i % 2 == 1 is out = out + ": " else is out = out + ", " end
+                end
+                let x: Value = self.items[i]
+                out = out + x.show()
+                i += 1
+            end
+            if self.kind == 5 is return out + "}}" end
+            return out + "]"
+        end
+        return self.type_name()
+    end
+end
+
+fn read_value(p: int) -> Value is
+    if p == 0 is return null_value() end
+    let kind: int = mw_val_type(p)
+    let v: Value = blank(kind)
+    if kind == 1 || kind == 6 is v.integer = mw_val_int(p) end
+    if kind == 2 is
+        v.number = mw_val_num(p)
+        v.integer = mw_val_int(p)
+        v.whole = mw_val_is_int(p) != 0
+    end
+    if kind == 3 is v.text = mw_val_str(p) end
+    if kind == 4 || kind == 5 is
+        let n: int = mw_val_len(p)
+        let mut i: int = 0
+        while i < n is
+            v.items.push(read_value(mw_val_at(p, i)))
+            i += 1
+        end
+    end
+    return v
+end
+
+;; a native copy of `v`; ownership goes to whoever receives the pointer
+fn write_value(v: Value) -> int is
+    let p: int = mw_val_new(v.kind)
+    if v.kind == 1 || v.kind == 8 || v.kind == 9 is mw_val_set_int(p, v.integer) end
+    if v.kind == 2 is
+        if v.whole is mw_val_set_int(p, v.integer) else is mw_val_set_num(p, v.number) end
+    end
+    if v.kind == 3 is mw_val_set_str(p, v.text) end
+    if v.kind == 4 || v.kind == 5 is
+        for x in v.items is mw_val_push(p, write_value(x)) end
+    end
+    return p
+end
+
+;; ── host functions and classes ──────────────────────────────────────────────
+
+;; what a host function receives
+pub struct Call is
+    pub vm: Wren
+    pub args: [Value]
+    ;; id of the foreign object the method was called on, -1 for static methods
+    pub self_id: int
+end
+
+impl Call is
+    pub fn arg(self, i: int) -> Value is
+        if i < 0 || i >= self.args.len() is return null_value() end
+        return self.args[i]
+    end
+
+    fn wrong(self, i: int, problem: err) -> err is
+        return "argument " + to_string(i + 1) + ": " + problem
+    end
+
+    pub fn int_arg(self, i: int) -> (int, err) is
+        let v: Value = self.arg(i)
+        let (x, problem) = v.as_int()
+        if problem != "" is return (0, self.wrong(i, problem)) end
+        return (x, "")
+    end
+
+    pub fn num_arg(self, i: int) -> (f64, err) is
+        let v: Value = self.arg(i)
+        let (x, problem) = v.as_num()
+        if problem != "" is return (0.0, self.wrong(i, problem)) end
+        return (x, "")
+    end
+
+    pub fn str_arg(self, i: int) -> (string, err) is
+        let v: Value = self.arg(i)
+        let (x, problem) = v.as_str()
+        if problem != "" is return ("", self.wrong(i, problem)) end
+        return (x, "")
+    end
+
+    pub fn bool_arg(self, i: int) -> (bool, err) is
+        let v: Value = self.arg(i)
+        let (x, problem) = v.as_bool()
+        if problem != "" is return (false, self.wrong(i, problem)) end
+        return (x, "")
+    end
+
+    ;; keep argument i (an object, list, map or function) after the call; free it when done
+    pub fn arg_ref(self, i: int) -> (Ref, err) is
+        let w: Wren = self.vm
+        let h: int = mw_arg_handle(w.handle, i)
+        if h < 0 is return (dead_ref(w), self.wrong(i, "not an object")) end
+        return (Ref { vm: w, id: h }, "")
+    end
+
+    ;; keep the object the method was called on
+    pub fn this_ref(self) -> (Ref, err) is
+        let w: Wren = self.vm
+        let h: int = mw_arg_handle(w.handle, -1)
+        if h < 0 is return (dead_ref(w), "a static method has no object") end
+        return (Ref { vm: w, id: h }, "")
+    end
+
+    ;; as a return value: hand the very same object back to the script
+    pub fn same_arg(self, i: int) -> Value is
+        let v: Value = blank(9)
+        v.integer = i
+        return v
+    end
+
+    pub fn same_this(self) -> Value is return self.same_arg(-1) end
+end
+
+pub struct HostClass is
+    pub modname: string
+    pub name: string
+    pub arity: int
+    pub constructible: bool
+    pub make: fn(Call) -> (int, err)
+    pub drop_fn: fn(int)
+end
+
+pub struct HostMethod is
+    pub class_id: int
+    pub is_static: bool
+    pub signature: string
+    pub body: fn(Call) -> (Value, err)
+end
+
+;; one stack trace entry
+pub struct Frame is
+    pub modname: string
+    pub line: int
+    pub name: string
+end
+
+;; details of the last failed script execution; kind is "" after a success,
+;; otherwise "compile", "runtime", "steps", "time" or "memory"
+pub struct ScriptError is
+    pub kind: string
+    pub modname: string
+    pub line: int
+    pub message: string
+    pub trace: [Frame]
+end
+
+fn no_error() -> ScriptError is
+    let trace: [Frame] = []
+    return ScriptError { kind: "", modname: "", line: 0, message: "", trace: trace }
+end
+
+pub struct Wren is
+    pub handle: int
+    pub failure: ScriptError
+    pub capture: bool
+    pub output: [string]
+    pub errors: [string]
+    pub module_names: [string]
+    pub module_sources: [string]
+    pub search_paths: [string]
+    pub classes: [HostClass]
+    pub methods: [HostMethod]
+end
+
+pub struct Class is
+    pub vm: Wren
+    pub id: int
+end
+
+fn no_constructor(c: Call) -> (int, err) is return (-1, "class has no host constructor") end
+fn no_drop(id: int) is return end
+
+fn add_method(c: Class, is_static: bool, signature: string, body: fn(Call) -> (Value, err)) -> err is
+    if c.id < 0 is return "class was not registered" end
+    let w: Wren = c.vm
+    if w.methods.len() >= 512 is return "too many host methods (limit 512)" end
+    w.methods.push(HostMethod { class_id: c.id, is_static: is_static, signature: signature, body: body })
+    return ""
+end
+
+impl Class is
+    ;; `static foo(_,_)` on the class itself
+    pub fn static_fn(self, signature: string, body: fn(Call) -> (Value, err)) -> err is
+        return add_method(self, true, signature, body)
+    end
+
+    ;; an instance method; the object is identified by `call.self_id`
+    pub fn method(self, signature: string, body: fn(Call) -> (Value, err)) -> err is
+        return add_method(self, false, signature, body)
+    end
+
+    ;; `Name.new(a0, ...)`: `make` returns the id your program uses for the new object
+    pub fn constructor(self, arity: int, make: fn(Call) -> (int, err)) is
+        if self.id < 0 is return end
+        let w: Wren = self.vm
+        let k: HostClass = w.classes[self.id]
+        k.arity = arity
+        k.constructible = true
+        k.make = make
+        w.classes[self.id] = k
+    end
+
+    ;; runs when Wren collects the object; it must not call back into the VM
+    pub fn finalizer(self, drop_fn: fn(int)) is
+        if self.id < 0 is return end
+        let w: Wren = self.vm
+        let k: HostClass = w.classes[self.id]
+        k.drop_fn = drop_fn
+        w.classes[self.id] = k
+    end
+end
+
+;; ── callbacks from the VM ───────────────────────────────────────────────────
+
+fn find_class(w: Wren, modname: string, name: string) -> int is
+    let mut i: int = 0
+    while i < w.classes.len() is
+        let k: HostClass = w.classes[i]
+        if k.modname == modname && k.name == name is return i end
+        i += 1
+    end
+    return -1
+end
+
+fn placeholders(n: int) -> string is
+    let mut out: string = ""
+    let mut i: int = 0
+    while i < n is
+        if i > 0 is out = out + ", " end
+        out = out + "a" + to_string(i)
+        i += 1
+    end
+    return out
+end
+
+;; "add(_,_)" -> "add(a0, a1)", "[_]=(_)" -> "[a0]=(a1)"; getters stay as they are
+fn declaration(signature: string) -> string is
+    let mut out: string = ""
+    let mut open: bool = false
+    let mut n: int = 0
+    let mut i: int = 0
+    while i < signature.len() is
+        let ch: string = signature[i..i + 1]
+        if ch == "(" || ch == "[" is open = true end
+        if ch == ")" || ch == "]" is open = false end
+        if ch == "_" && open is
+            out = out + "a" + to_string(n)
+            n += 1
+        else is
+            out = out + ch
+        end
+        i += 1
+    end
+    return out
+end
+
+;; Wren declarations of the host classes of one module
+fn host_source(w: Wren, modname: string) -> string is
+    let mut out: string = ""
+    let mut i: int = 0
+    while i < w.classes.len() is
+        let k: HostClass = w.classes[i]
+        if k.modname == modname is
+            if k.constructible is out = out + "foreign " end
+            out = out + "class " + k.name + " {{\n"
+            if k.constructible is
+                out = out + "  construct new(" + placeholders(k.arity) + ") {{}}\n"
+            end
+            for m in w.methods is
+                if m.class_id == i is
+                    out = out + "  foreign "
+                    if m.is_static is out = out + "static " end
+                    out = out + declaration(m.signature) + "\n"
+                end
+            end
+            out = out + "}}\n"
+        end
+        i += 1
+    end
+    return out
+end
+
+fn load_module(w: Wren, name: string) -> i32 is
+    let mut source: string = host_source(w, name)
+    let mut found: bool = source != ""
+    let mut i: int = 0
+    while i < w.module_names.len() is
+        if w.module_names[i] == name is
+            source = source + w.module_sources[i]
+            found = true
+        end
+        i += 1
+    end
+    ;; files: only plain relative names, a script must not escape the search paths
+    if !found && !name.contains("..") && !name.starts_with("/") is
+        for dir in w.search_paths is
+            let path: string = dir + "/" + name + ".wren"
+            if fs::exists(path) is
+                source = fs::read(path)
+                found = true
+                break
+            end
+        end
+    end
+    if !found is return -1 end
+    mw_set_source(w.handle, source)
+    return 0
+end
+
+fn current_call(w: Wren) -> Call is
+    let args: [Value] = []
+    let n: int = mw_arg_count(w.handle)
+    let mut i: int = 0
+    while i < n is
+        args.push(read_value(mw_arg(w.handle, i)))
+        i += 1
+    end
+    return Call { vm: w, args: args, self_id: mw_self_id(w.handle) }
+end
+
+fn on_error(w: Wren, kind: int, line: int, modname: string, message: string) is
+    let place: string = modname + ":" + to_string(line)
+    let failure: ScriptError = w.failure
+    ;; deep recursion reports every frame: keep the first 32 entries only
+    if kind != 1 && w.errors.len() >= 32 is return end
+    if kind == 0 || kind == 1 is
+        ;; a compile error inside an import is followed by a runtime error: keep the first
+        if failure.kind == "" is
+            failure.message = message
+            failure.kind = "runtime"
+            if kind == 0 is
+                failure.kind = "compile"
+                failure.modname = modname
+                failure.line = line
+            end
+        end
+    else is
+        if failure.trace.len() == 0 && failure.kind != "compile" is
+            failure.modname = modname
+            failure.line = line
+        end
+        failure.trace.push(Frame { modname: modname, line: line, name: message })
+    end
+    if kind == 0 is
+        w.errors.push(place + ": compile error: " + message)
+    elsif kind == 1 is
+        w.errors.push("runtime error: " + message)
+    else is
+        w.errors.push("  at " + place + " in " + message)
+    end
+end
+
+fn on_event(w: Wren, event: i32, n: i32, m: i32, a: string, b: string, c: string) -> i32 is
+    if event == 1 is
+        if w.capture is w.output.push(a) else is write(a) end
+        return 0
+    end
+    if event == 2 is
+        on_error(w, n, m, a, b)
+        return 0
+    end
+    if event == 3 is return load_module(w, a) end
+    if event == 4 is
+        let class_id: int = find_class(w, a, b)
+        let mut i: int = 0
+        while i < w.methods.len() is
+            let h: HostMethod = w.methods[i]
+            if h.class_id == class_id && h.signature == c && h.is_static == (n != 0) is return i end
+            i += 1
+        end
+        return -1
+    end
+    if event == 5 is
+        let h: HostMethod = w.methods[n]
+        let body: fn(Call) -> (Value, err) = h.body
+        let (result, problem) = body(current_call(w))
+        if problem != "" is
+            mw_set_error(w.handle, problem)
+            return 1
+        end
+        mw_set_return(w.handle, write_value(result))
+        return 0
+    end
+    if event == 6 is
+        let k: HostClass = w.classes[n]
+        let make: fn(Call) -> (int, err) = k.make
+        let (id, problem) = make(current_call(w))
+        if problem != "" is
+            mw_set_error(w.handle, problem)
+            return 1
+        end
+        mw_set_new_id(w.handle, id)
+        return 0
+    end
+    if event == 7 is
+        let k: HostClass = w.classes[n]
+        let drop_fn: fn(int) = k.drop_fn
+        drop_fn(m)
+        return 0
+    end
+    if event == 8 is
+        let class_id: int = find_class(w, a, b)
+        if class_id < 0 is return -1 end
+        let k: HostClass = w.classes[class_id]
+        if !k.constructible is return -1 end
+        return class_id
+    end
+    return -1
+end
+
+;; The closure only forwards: H# captures a variable that a closure mutates by reference,
+;; which would dangle once this function has returned.
+fn dispatcher(w: Wren) -> fn(i32, i32, i32, string, string, string) -> i32 is
+    return |event: i32, n: i32, m: i32, a: string, b: string, c: string| -> i32 is
+        return on_event(w, event, n, m, a, b, c)
+    end
+end
+
+;; ── the VM ──────────────────────────────────────────────────────────────────
+
+;; sizes in bytes, growth in percent; 0 keeps Wren's default
+pub fn new_with(initial_heap: int, min_heap: int, growth: int) -> Wren is
+    let output: [string] = []
+    let errors: [string] = []
+    let names: [string] = []
+    let sources: [string] = []
+    let paths: [string] = []
+    let classes: [HostClass] = []
+    let methods: [HostMethod] = []
+    let w: Wren = Wren { handle: 0, failure: no_error(), capture: false, output: output, errors: errors, module_names: names,
+                         module_sources: sources, search_paths: paths, classes: classes, methods: methods }
+    w.handle = mw_new(dispatcher(w), initial_heap, min_heap, growth)
+    return w
+end
+
+pub fn new_vm() -> Wren is return new_with(0, 0, 0) end
+
+fn usable(w: Wren) -> err is
+    if w.handle == 0 is return "the Wren VM is closed" end
+    if mw_busy(w.handle) != 0 is return "the Wren VM is busy: host functions cannot call back into it" end
+    return ""
+end
+
+fn collect_errors(w: Wren) -> err is
+    let mut out: string = ""
+    for line in w.errors is
+        if out != "" is out = out + "\n" end
+        out = out + line
+    end
+    if out == "" is return "Wren call failed" end
+    return out
+end
+
+fn clear_errors(w: Wren) is
+    let empty: [string] = []
+    w.errors = empty
+    w.failure = no_error()
+end
+
+;; turns the collected messages into the `err` string and finishes the ScriptError
+fn failed_run(w: Wren) -> err is
+    let hit: int = mw_limit_hit(w.handle)
+    let failure: ScriptError = w.failure
+    if hit == 1 is failure.kind = "steps" end
+    if hit == 2 is failure.kind = "time" end
+    if hit == 3 is failure.kind = "memory" end
+    return collect_errors(w)
+end
+
+fn identifier(s: string) -> bool is
+    let allowed: string = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_"
+    if s.len() == 0 || "0123456789_".contains(s[0..1]) is return false end
+    let mut i: int = 0
+    while i < s.len() is
+        if !allowed.contains(s[i..i + 1]) is return false end
+        i += 1
+    end
+    return true
+end
+
+fn signature_of(name: string, argc: int) -> string is
+    let mut out: string = name + "("
+    let mut i: int = 0
+    while i < argc is
+        if i > 0 is out = out + "," end
+        out = out + "_"
+        i += 1
+    end
+    return out + ")"
+end
+
+;; ── references to Wren objects ──────────────────────────────────────────────
+
+;; keeps one Wren object (function, instance, class, fiber) alive until `free`
+pub struct Ref is
+    pub vm: Wren
+    pub id: int
+end
+
+fn dead_ref(w: Wren) -> Ref is return Ref { vm: w, id: -1 } end
+
+;; leaves the result in the native side; callers read it at once
+fn perform(r: Ref, signature: string, args: [Value]) -> err is
+    let w: Wren = r.vm
+    let problem: err = usable(w)
+    if problem != "" is return problem end
+    if r.id < 0 is return "the reference was freed" end
+    if args.len() > 16 is return "Wren allows at most 16 arguments" end
+    clear_errors(w)
+    let packed: int = mw_val_new(4)
+    for x in args is mw_val_push(packed, write_value(x)) end
+    if mw_call(w.handle, r.id, signature, packed) != 0 is return failed_run(w) end
+    return ""
+end
+
+fn finish_value(w: Wren) -> Value is
+    let v: Value = read_value(mw_result(w.handle))
+    let h: int = mw_result_handle(w.handle)
+    if h >= 0 is mw_release(w.handle, h) end
+    return v
+end
+
+impl Ref is
+    ;; call a method: obj.call_method("damage", [of_int(5)])
+    pub fn call_method(self, name: string, args: [Value]) -> (Value, err) is
+        let problem: err = perform(self, signature_of(name, args.len()), args)
+        if problem != "" is return (null_value(), problem) end
+        return (finish_value(self.vm), "")
+    end
+
+    ;; call a Wren function (`Fn`)
+    pub fn invoke(self, args: [Value]) -> (Value, err) is
+        return self.call_method("call", args)
+    end
+
+    ;; like call_method, for methods that return an object (constructors, factories)
+    pub fn call_object(self, name: string, args: [Value]) -> (Ref, err) is
+        let w: Wren = self.vm
+        let problem: err = perform(self, signature_of(name, args.len()), args)
+        if problem != "" is return (dead_ref(w), problem) end
+        let h: int = mw_result_handle(w.handle)
+        if h < 0 is return (dead_ref(w), name + " did not return an object") end
+        return (Ref { vm: w, id: h }, "")
+    end
+
+    ;; read a getter / field accessor
+    pub fn read(self, name: string) -> (Value, err) is
+        let args: [Value] = []
+        let problem: err = perform(self, name, args)
+        if problem != "" is return (null_value(), problem) end
+        return (finish_value(self.vm), "")
+    end
+
+    ;; call a setter
+    pub fn assign(self, name: string, value: Value) -> err is
+        let problem: err = perform(self, name + "=(_)", [value])
+        if problem != "" is return problem end
+        let ignored: Value = finish_value(self.vm)
+        return ""
+    end
+
+    ;; pass the object back to Wren as an argument or a return value of `invoke`
+    pub fn value(self) -> Value is
+        let v: Value = blank(8)
+        v.integer = self.id
+        return v
+    end
+
+    pub fn free(self) is
+        let w: Wren = self.vm
+        if w.handle != 0 && self.id >= 0 is mw_release(w.handle, self.id) end
+        self.id = -1
+    end
+end
+
+impl Wren is
+    ;; ── running code ────────────────────────────────────────────────────────
+
+    pub fn exec_in(self, modname: string, source: string) -> err is
+        let problem: err = usable(self)
+        if problem != "" is return problem end
+        clear_errors(self)
+        if mw_interpret(self.handle, modname, source) != 0 is return failed_run(self) end
+        return ""
+    end
+
+    ;; run source in the "main" module
+    pub fn exec(self, source: string) -> err is
+        return self.exec_in("main", source)
+    end
+
+    pub fn exec_file(self, path: string) -> err is
+        if !fs::exists(path) is return "no such file: " + path end
+        return self.exec(fs::read(path))
+    end
+
+    ;; evaluate one expression in "main"
+    pub fn eval(self, expression: string) -> (Value, err) is
+        if usable(self) != "" is return (null_value(), usable(self)) end
+        if mw_has_variable(self.handle, "main", "MwTmp_") == 0 is
+            let declared: err = self.exec("var MwTmp_ = null")
+            if declared != "" is return (null_value(), declared) end
+        end
+        let problem: err = self.exec("MwTmp_ = (" + expression + ")")
+        if problem != "" is return (null_value(), problem) end
+        let (v, missing) = self.get_global("main", "MwTmp_")
+        let reset: err = self.exec("MwTmp_ = null")
+        return (v, missing)
+    end
+
+    pub fn eval_int(self, expression: string) -> (int, err) is
+        let (v, problem) = self.eval(expression)
+        if problem != "" is return (0, problem) end
+        return v.as_int()
+    end
+
+    pub fn eval_str(self, expression: string) -> (string, err) is
+        let (v, problem) = self.eval(expression)
+        if problem != "" is return ("", problem) end
+        return v.as_str()
+    end
+
+    pub fn last_error(self) -> ScriptError is
+        return self.failure
+    end
+
+    ;; per exec / call: method calls + loop iterations, wall clock, VM heap; 0 = unlimited
+    pub fn set_limits(self, max_steps: int, timeout_ms: int, max_memory: int) is
+        if self.handle != 0 is mw_set_limits(self.handle, max_steps, timeout_ms, max_memory) end
+    end
+
+    ;; ── globals ─────────────────────────────────────────────────────────────
+
+    pub fn get_global(self, modname: string, name: string) -> (Value, err) is
+        let problem: err = usable(self)
+        if problem != "" is return (null_value(), problem) end
+        if mw_get_variable(self.handle, modname, name) != 0 is
+            return (null_value(), "no variable '" + name + "' in module '" + modname + "'")
+        end
+        return (finish_value(self), "")
+    end
+
+    ;; create or overwrite a top level variable
+    pub fn set_global(self, modname: string, name: string, value: Value) -> err is
+        let problem: err = usable(self)
+        if problem != "" is return problem end
+        if !identifier(name) is return "not a valid Wren variable name: " + name end
+        if mw_has_variable(self.handle, modname, name) == 0 is
+            let declared: err = self.exec_in(modname, "var " + name + " = null")
+            if declared != "" is return declared end
+        end
+        let setter: string = "MwSet_" + name
+        if mw_has_variable(self.handle, modname, setter) == 0 is
+            let made: err = self.exec_in(modname, "var " + setter + " = Fn.new {{|mwv_| " + name + " = mwv_ }}")
+            if made != "" is return made end
+        end
+        let (f, missing) = self.reference(modname, setter)
+        if missing != "" is return missing end
+        let (ignored, failed) = f.invoke([value])
+        f.free()
+        return failed
+    end
+
+    ;; hold the object stored in a top level variable
+    pub fn reference(self, modname: string, name: string) -> (Ref, err) is
+        let problem: err = usable(self)
+        if problem != "" is return (dead_ref(self), problem) end
+        let h: int = mw_variable_handle(self.handle, modname, name)
+        if h < 0 is return (dead_ref(self), "no variable '" + name + "' in module '" + modname + "'") end
+        return (Ref { vm: self, id: h }, "")
+    end
+
+    ;; ── extending the script world ──────────────────────────────────────────
+
+    ;; a class implemented by the host; scripts use `import "modname" for Name`
+    pub fn host_class(self, modname: string, name: string) -> Class is
+        let existing: int = find_class(self, modname, name)
+        if existing >= 0 is return Class { vm: self, id: existing } end
+        if self.classes.len() >= 64 || !identifier(name) is return Class { vm: self, id: -1 } end
+        self.classes.push(HostClass { modname: modname, name: name, arity: 0, constructible: false,
+                                      make: no_constructor, drop_fn: no_drop })
+        return Class { vm: self, id: self.classes.len() - 1 }
+    end
+
+    ;; an importable module from a string (added after the host classes of the same module)
+    pub fn define_module(self, name: string, source: string) is
+        self.module_names.push(name)
+        self.module_sources.push(source)
+    end
+
+    ;; `import "name"` also looks for <dir>/name.wren
+    pub fn add_search_path(self, dir: string) is
+        self.search_paths.push(dir)
+    end
+
+    ;; ── output, memory, lifetime ────────────────────────────────────────────
+
+    ;; collect System.print instead of writing it to stdout
+    pub fn capture_output(self) is
+        self.capture = true
+    end
+
+    pub fn take_output(self) -> string is
+        let mut out: string = ""
+        for part in self.output is out = out + part end
+        let empty: [string] = []
+        self.output = empty
+        return out
+    end
+
+    pub fn used_memory(self) -> int is
+        if self.handle == 0 is return 0 end
+        return mw_bytes(self.handle)
+    end
+
+    pub fn collect_garbage(self) is
+        if self.handle != 0 is mw_gc(self.handle) end
+    end
+
+    pub fn close(self) -> err is
+        if self.handle == 0 is return "" end
+        if mw_free(self.handle) != 0 is return "the Wren VM cannot be closed from a callback" end
+        self.handle = 0
+        return ""
+    end
+
+    ;; ── coroutines (Wren fibers) ────────────────────────────────────────────
+
+    ;; turn the top level function `name` into a resumable fiber
+    pub fn coroutine(self, modname: string, name: string) -> (Coroutine, err) is
+        let none: Coroutine = Coroutine { fiber: dead_ref(self) }
+        let problem: err = usable(self)
+        if problem != "" is return (none, problem) end
+        if mw_has_variable(self.handle, "main", "MwFibers_") == 0 is
+            let made: err = self.exec("class MwFiber_ {{\n  static make(f) {{ Fiber.new(f) }}\n  static resume(f, v) {{ f.call(v) }}\n}}\nvar MwFibers_ = MwFiber_")
+            if made != "" is return (none, made) end
+        end
+        let (body, missing) = self.reference(modname, name)
+        if missing != "" is return (none, missing) end
+        let (tools, lost) = self.reference("main", "MwFibers_")
+        if lost != "" is return (none, lost) end
+        let (fiber, failed) = tools.call_object("make", [body.value()])
+        body.free()
+        tools.free()
+        if failed != "" is return (none, failed) end
+        return (Coroutine { fiber: fiber }, "")
+    end
+end
+
+pub struct Coroutine is
+    pub fiber: Ref
+end
+
+impl Coroutine is
+    pub fn is_done(self) -> bool is
+        let f: Ref = self.fiber
+        let (v, problem) = f.read("isDone")
+        return problem != "" || v.integer != 0
+    end
+
+    ;; run until the next Fiber.yield(x) or the end; returns x (or the final value)
+    pub fn resume(self, input: Value) -> (Value, err) is
+        if self.is_done() is return (null_value(), "the coroutine has finished") end
+        let f: Ref = self.fiber
+        let w: Wren = f.vm
+        let (tools, lost) = w.reference("main", "MwFibers_")
+        if lost != "" is return (null_value(), lost) end
+        let (out, failed) = tools.call_method("resume", [f.value(), input])
+        tools.free()
+        return (out, failed)
+    end
+
+    pub fn free(self) is
+        let f: Ref = self.fiber
+        f.free()
+    end
+end
