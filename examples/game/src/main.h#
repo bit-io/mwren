@@ -1,0 +1,84 @@
+using: 2027
+
+get [bit::mwren as mw] from [*]
+
+;; host data: Wren objects only carry an index into these arrays
+pub struct World is
+    pub names: [string]
+    pub health: [int]
+end
+
+fn spawn(world: World, call: mw::Call) -> (int, err) is
+    let (name, problem) = call.str_arg(0)
+    if problem != "" is return (-1, problem) end
+    world.names.push(name)
+    world.health.push(100)
+    return (world.names.len() - 1, "")
+end
+
+fn damage(world: World, call: mw::Call) -> (mw::Value, err) is
+    let (points, problem) = call.int_arg(0)
+    if problem != "" is return (mw::null_value(), problem) end
+    let id: int = call.self_id
+    world.health[id] = world.health[id] - points
+    return (mw::null_value(), "")
+end
+
+fn register(vm: mw::Wren, world: World) is
+    let player: mw::Class = vm.host_class("game", "Player")
+    player.constructor(1, |c: mw::Call| -> (int, err) is return spawn(world, c) end)
+    let a: err = player.method("damage(_)", |c: mw::Call| -> (mw::Value, err) is return damage(world, c) end)
+    let b: err = player.method("hp", |c: mw::Call| -> (mw::Value, err) is
+        return (mw::of_int(world.health[c.self_id]), "")
+    end)
+    let d: err = player.method("name", |c: mw::Call| -> (mw::Value, err) is
+        return (mw::of_str(world.names[c.self_id]), "")
+    end)
+
+    let log: mw::Class = vm.host_class("game", "Log")
+    let e: err = log.static_fn("info(_)", |c: mw::Call| -> (mw::Value, err) is
+        let message: mw::Value = c.arg(0)
+        writeln("[gra] " + message.show())
+        return (mw::null_value(), "")
+    end)
+end
+
+fn run(vm: mw::Wren) -> err is
+    let loaded: err = vm.exec_file("scripts/ai.wren")
+    if loaded != "" is return loaded end
+
+    let (on_turn, e1) = vm.reference("main", "onTurn")
+    if e1 != "" is return e1 end
+    let mut turn: int = 1
+    while turn <= 3 is
+        let (hp, e2) = on_turn.invoke([mw::of_int(turn * 5)])
+        if e2 != "" is return e2 end
+        writeln("tura " + to_string(turn) + ": HP = " + hp.show())
+        turn += 1
+    end
+    on_turn.free()
+
+    let (story, e3) = vm.coroutine("main", "story")
+    if e3 != "" is return e3 end
+    let (question, e4) = story.resume(mw::of_str("Ada"))
+    if e4 != "" is return e4 end
+    writeln(question.show())
+    let (ending, e5) = story.resume(mw::of_str("tak"))
+    if e5 != "" is return e5 end
+    writeln(ending.show())
+    story.free()
+    return ""
+end
+
+fn main() is
+    let names: [string] = []
+    let health: [int] = []
+    let world: World = World { names: names, health: health }
+    let vm: mw::Wren = mw::new_vm()
+    register(vm, world)
+    ;; scripts get at most 1 million calls/iterations, 500 ms and 16 MB per run
+    vm.set_limits(1000000, 500, 16777216)
+    let problem: err = run(vm)
+    if problem != "" is ewrite("błąd: " + problem) end
+    let closed: err = vm.close()
+end
