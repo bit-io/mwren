@@ -1,0 +1,13 @@
+[package]
+-> name => mwren-game
+-> version => 0.1.0
+-> lang => h#
+
+[edition]
+-> edition => 2027
+
+[layout]
+-> src => src
+
+[dependencies]
+-> mwren => newest
